@@ -1,0 +1,12 @@
+# Build output
+/gateway
+*.o
+
+# Python cache created when running the tests
+__pycache__/
+*.pyc
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
