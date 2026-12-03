@@ -1,10 +1,9 @@
-# Build output
-/gateway
-*.o
+# CMake build directory
+/build/
 
-# Python cache created when running the tests
-__pycache__/
-*.pyc
+# Other build output
+*.o
+*.a
 
 # Editor and OS files
 .vscode/

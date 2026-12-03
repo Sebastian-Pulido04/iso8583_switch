@@ -1,226 +1,294 @@
-# TCP Gateway Skeleton (Week 10, Day 2)
+# ISO 8583 Parser in C++17 (Week 10, Day 3)
 
-A C++17 TCP proxy that accepts client connections and forwards the byte stream,
-unchanged, in both directions to an ISO 8583 authorizer. It is the networking
-skeleton of a payment gateway: it does not frame or parse ISO 8583 messages.
+A C++17 parser for ISO 8583 payloads, configured for the NIBSS POS Interface
+Specification v1.16. It decodes the MTI, the primary and optional secondary
+ASCII-hex bitmaps and the data elements, and rejects malformed input with
+`ParseError`.
+
+The repository also contains the working Day 2 TCP gateway provided with the
+starter project. The gateway is unchanged: it still forwards bytes
+transparently, and the parser is a separate component.
 
 ## Repository layout
 
 ```
 .
-├── Makefile               build configuration
+├── CMakeLists.txt             build configuration (starter, unchanged)
 ├── README.md
-├── logger.hpp             thread-safe logger 
-├── public/
-│   └── test_gateway.py    public black-box tests 
-└── src/
-    └── main.cpp           the gateway
+├── include/
+│   ├── iso8583_parser.hpp     parser interface and contracts (starter, unchanged)
+│   ├── gateway.hpp            ┐
+│   ├── session.hpp            │ Day 2 gateway (starter, unchanged)
+│   └── logger.hpp             ┘
+├── src/
+│   ├── iso8583_parser.cpp     the parser: Tasks 1 to 5
+│   ├── main.cpp, gateway.cpp, session.cpp, logger.cpp   Day 2 gateway (unchanged)
+└── tests/
+    └── parser_tests.cpp       public parser tests (starter, unchanged)
 ```
 
-## Build
+All the work for this assignment is in `src/iso8583_parser.cpp`. The class and
+function signatures in `include/iso8583_parser.hpp` were kept as given.
+
+## Dependencies
+
+- Linux
+- CMake 3.16 or newer
+- A C++17 compiler (`g++` 7 or newer, or `clang++` 5 or newer)
+- Boost.System and the Boost headers, for the gateway only
+  (Ubuntu/Debian: `sudo apt install libboost-system-dev`)
+
+The parser library and its tests use only the C++ standard library.
+
+
+## Build and test
 
 From a clean clone:
 
 ```sh
-git clone https://github.com/Sebastian-Pulido04/iso8583_switch.git
-cd <repository-folder>
-make
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-The executable is created at **`./gateway`**, in the repository root.
-
-The compiler flags are
-`-std=c++17 -Wall -Wextra -pedantic -O2 -pthread`.
-
-## Usage
-
-```sh
-./gateway <listen_ip:port> <authorizer_ip:port>
-```
-
-Example: listen on all interfaces, port 8500, and forward to an authorizer on
-the local machine, port 8600:
-
-```sh
-./gateway 0.0.0.0:8500 127.0.0.1:8600
-```
-
-- Argument 1 is the IPv4 address and port the gateway listens on.
-- Argument 2 is the IPv4 address and port of the authorizer.
-- Both must be `x.x.x.x:port`, with a numeric IPv4 address and a port from 1 to 65535.
-
-Invalid arguments are rejected with an explanation and exit code 2:
-
-```
-$ ./gateway 0.0.0.0:99999 127.0.0.1:8600
-Error in listen endpoint '0.0.0.0:99999': invalid port '99999' (must be 1-65535)
-Usage: ./gateway <listen_ip:port> <authorizer_ip:port>
-Example: ./gateway 0.0.0.0:8500 127.0.0.1:8600
-```
-
-If the listening address cannot be bound (for example, the port is already in
-use), the gateway logs the reason and exits with code 1. Otherwise it runs
-until it is stopped (Ctrl+C or `SIGTERM`).
-
-Logs go to standard output, one line per event, with a timestamp, severity and
-thread id:
-
-```
-[2026-12-02 00:28:48] [INFO] [thread 139838379247424] Client connected from 127.0.0.1:46280 (fd 4)
-[2026-12-02 00:28:48] [INFO] [thread 139838372181696] Session started for 127.0.0.1:46280
-```
-## Testing 
-Run the following command from the cloned repository root: 
-```
-python3 public/test_gateway.py --gateway-cmd './gateway {listen} {authorizer}'
-```
-
-## Architecture
-
-The design follows the suggested architecture: one thread per client
-connection, and one dedicated authorizer connection per client.
-
-
-### Connection ownership
-
-- The **main thread** owns the listening socket for the whole life of the
-  process. It only runs the `accept()` loop.
-- Each **accepted socket** is moved into a new worker thread, which becomes its
-  only owner.
-- Each **worker** opens its own outgoing connection to the authorizer, so it
-  owns exactly two sockets: its client and its authorizer. Nothing is shared
-  between workers.
-- Every file descriptor is wrapped in a small move-only RAII class (`Socket`)
-  that closes it in its destructor. Each descriptor has exactly one owner and
-  is closed exactly once, on every exit path: normal end, I/O error, failed
-  `connect()` or exception.
-
-### Concurrency
-
-- Workers are `std::thread`s that are detached right after creation. Each one
-  releases everything it owns before it exits.
-- Inside a worker, `poll()` waits on both of its sockets at once. Whichever is
-  readable is read with `recv()`, and exactly the bytes received are written to
-  the other socket with `send_all()`. Bytes can flow in either direction at any
-  time (TCP is full duplex), and the connection stays open for any number of
-  messages.
-- Workers share no sockets or buffers, so the forwarding code needs no mutex.
-  The only shared object is the logger, which serializes its own output with a
-  mutex.
-
-### Transparent forwarding
-
-- The gateway never interprets the bytes. It does not use the 2-byte length
-  header, and it does not parse the MTI or the bitmap.
-- `recv()` boundaries are not message boundaries, and the gateway does not
-  treat them as such. It forwards every byte in order, so a message split
-  across several reads, or several messages in one read, reach the other side
-  unchanged.
-- Received data is handled as raw bytes with an explicit length, never as a C
-  string, so zero bytes and values such as `0x80` or `0xFF` are preserved.
-- `send_all()` loops until every byte is written, because `send()` may accept
-  fewer bytes than requested.
 
 ## Public test results
 
-Run from the repository root, after `make`:
+```
+    Start 1: parser_fixed
+1/5 Test #1: parser_fixed .....................   Passed    0.00 sec
+    Start 2: parser_llvar
+2/5 Test #2: parser_llvar .....................   Passed    0.00 sec
+    Start 3: parser_lllvar
+3/5 Test #3: parser_lllvar ....................   Passed    0.00 sec
+    Start 4: parser_bitmap
+4/5 Test #4: parser_bitmap ....................   Passed    0.00 sec
+    Start 5: parser_message
+5/5 Test #5: parser_message ...................   Passed    0.00 sec
 
-```sh
-python3 public/test_gateway.py --gateway-cmd './gateway {listen} {authorizer}'
+100% tests passed, 0 tests failed out of 5
 ```
 
-Result (all 5 tests pass):
+## Parser design
+
+A payload is `MTI (4) + bitmap(s) (16 or 32 hex characters) + data elements`,
+with no separators. The parser keeps a cursor (the offset of the next unread
+byte) and advances it by exactly the number of bytes each item uses.
 
 ```
-test_p1_authorization (__main__.GatewayCase.test_p1_authorization) ... ok
-test_p2_reuse_connection (__main__.GatewayCase.test_p2_reuse_connection) ... ok
-test_p3_two_clients (__main__.GatewayCase.test_p3_two_clients) ... ok
-test_p4_reconnect (__main__.GatewayCase.test_p4_reconnect) ... ok
-test_p5_binary_bytes (__main__.GatewayCase.test_p5_binary_bytes) ... ok
-
-----------------------------------------------------------------------
-Ran 5 tests in 1.202s
-
-OK
+payload ─► MTI ─► bitmap(s) ─► for each present DE, in ascending order:
+                                  look up its spec in the table
+                                  read it as FIXED, LLVAR or LLLVAR
+           ─► cursor must be exactly at the end ─► complete ParsedMessage
+any failure ─► ParseError (nothing partial is returned)
 ```
 
-| Test | Scenario | Result |
-|---|---|---|
-| P1 | A request and response through the gateway | Pass |
-| P2 | Multiple messages on one connection | Pass |
-| P3 | Two concurrent clients | Pass |
-| P4 | Disconnect and reconnect | Pass |
-| P5 | Binary byte preservation | Pass |
+### One bounds check for every read
+
+Every read in the parser, whether MTI, bitmap, length prefix or field value,
+goes through one internal helper, `take(wire, offset, count, what)`:
+
+```cpp
+if (offset > wire.size()) throw ParseError(...);
+const std::size_t remaining = wire.size() - offset;   // cannot wrap: offset <= size
+if (count > remaining)    throw ParseError(...);
+value = wire.substr(offset, count);                   // exactly count bytes
+offset += count;
+```
+
+- It never computes `offset + count`, which could wrap around for large
+  `std::size_t` values and make the check pass by mistake.
+- It checks the exact byte count before calling `substr()`, which would
+  otherwise silently return a shorter string.
+- It only moves the cursor after a successful read.
+
+### Task 1: FIXED
+
+`parse_fixed()` reads exactly `length` bytes through `take()`. Reading exactly
+the remaining bytes is valid; reading zero bytes at the end is valid.
+
+### Task 2: LLVAR and LLLVAR
+
+Both call one shared helper that treats the length prefix as untrusted:
+
+1. Read exactly 2 (LLVAR) or 3 (LLLVAR) prefix bytes, bounds-checked.
+2. Reject the field if any prefix character is not an ASCII decimal digit.
+3. Convert the checked digits to a number.
+4. Reject a length above the specification's maximum.
+5. Reject a length above the bytes remaining.
+6. Read exactly that many bytes.
+
+A bad length is rejected, never shortened to fit. The digit check is a plain
+`c >= '0' && c <= '9'` instead of `std::isdigit`, which depends on the locale
+and is undefined for negative `char` values (bytes 0x80 to 0xFF). Digits are
+converted by hand instead of with `std::stoul`, which would accept leading
+spaces and signs. The helper works on a copy of the cursor, so a failure leaves
+the caller's offset unchanged.
+
+### Task 3: bitmaps
+
+`parse_bitmaps()` reads 16 hex characters (bounds-checked), validates all of
+them before setting any flag, and decodes 4 bits per character, most
+significant bit first: bit `n` of the primary bitmap marks DE`n`. If bit 1 is
+set, it reads and decodes 16 more characters as the secondary bitmap, for DE65
+to DE128. Bit 1 is the secondary bitmap indicator, so `present[1]` is always
+`false` in the result. Upper and lower case hex digits are both accepted.
+
+### Task 4: NIBSS table
+
+The 20 required Data Elements, taken from section 4 (Data Element Definition)
+of the NIBSS POS Interface Specifications, ISO 8583 (1987 version), Version
+1.16:
+
+| DE | Name | Spec attribute | Table entry |
+|---|---|---|---|
+| 2 | Primary Account Number | LLVAR n..19 | LLVAR, max 19 |
+| 3 | Processing Code | an 6 | FIXED 6 |
+| 4 | Amount, Transaction | n 12 | FIXED 12 |
+| 7 | Transmission Date and Time | n 10 | FIXED 10 |
+| 11 | System Trace Audit Number | n 6 | FIXED 6 |
+| 12 | Time, Local Transaction | n 6 | FIXED 6 |
+| 13 | Date, Local Transaction | n 4 | FIXED 4 |
+| 14 | Date, Expiration | n 4 | FIXED 4 |
+| 18 | Merchant Type | n 4 | FIXED 4 |
+| 22 | POS Entry Mode | N3 | FIXED 3 |
+| 25 | POS Condition Code | n2 | FIXED 2 |
+| 32 | Acquiring Institution Id Code | LLVAR an..11 | LLVAR, max 11 |
+| 35 | Track 2 Data | LLVAR z..37 | LLVAR, max 37 |
+| 37 | Retrieval Reference Number | an 12 | FIXED 12 |
+| 39 | Response Code | an 2 | FIXED 2 |
+| 41 | Card Acceptor Terminal Id | ans 8 | FIXED 8 |
+| 42 | Card Acceptor Id Code | ans 15 | FIXED 15 |
+| 49 | Currency Code, Transaction | n 3 | FIXED 3 |
+| 55 | ICC System Related Data | LLLVAR ANS..510 | LLLVAR, max 510 |
+| 123 | POS Data Code | LLLVAR an15 | LLLVAR, max 15 |
 
 
-## Questions
+### Task 5: complete message
 
-**1. Why can one `recv()` return only part of an ISO 8583 message?**
+`parse()`:
 
-TCP is a byte stream, not a message protocol. It guarantees that bytes arrive
-complete and in order, but it does not preserve the boundaries of the sender's
-writes. A message can be split across several TCP segments by the network, by
-the sender's or receiver's buffers, or by the MSS. `recv()` returns whatever
-bytes are available in the kernel's receive buffer at that moment, up to the
-size of the buffer you pass. So one message can arrive over several `recv()`
-calls (fragmentation), and one `recv()` can return the end of one message plus
-the start of the next (coalescing). A successful `recv()` only says how many
-bytes were read, never that a whole message arrived. Message boundaries must
-come from framing (for example the 2-byte length header). This gateway is a
-transparent relay: it forwards exactly the `n` bytes each `recv()` returns, in
-order, so it never needs to know where a message ends.
+1. Reads the 4-byte MTI and checks that it is four decimal digits.
+2. Decodes the bitmap(s).
+3. For each present DE from 2 to 128, in ascending order, looks up its
+   specification and calls the FIXED, LLVAR or LLLVAR reader. A DE marked
+   `unused` is rejected: its length is unknown, so no later field could be
+   located.
+4. Rejects the message if any bytes remain after the last field.
 
-**2. What is the difference between the listening socket and an accepted socket?**
+Errors from a field are rethrown with the DE number added, for example
+`DE2: LLVAR length 20 exceeds the maximum 19 at offset 20`.
 
-The listening socket is created with `socket()`, `bind()` and `listen()`. It is
-passive: it is bound to the gateway's local address and port, it never carries
-application data, and it only queues incoming connection requests. It stays
-open for the whole life of the gateway. Each call to `accept()` returns a new,
-separate socket, connected to one specific client. That accepted socket carries
-the bytes of that client's session in both directions, and it is closed when
-the session ends, while the listening socket keeps accepting other clients. In
-this gateway the main thread owns the listening socket, and each accepted
-socket is moved to the worker thread for its session, which is its only owner.
+The result is built in a local `ParsedMessage` that is returned only after
+every check has passed. Any error throws before that point, so a caller never
+receives a partially parsed message. The parser keeps no state between
+messages; it reads the field table given to its constructor (the NIBSS table
+by default), so a different host only needs a different table.
 
-**3. Why does a successful `send()` not always mean that all requested bytes were sent?**
+The parser only observes a message. It does not change any bytes, and the
+gateway keeps forwarding the original bytes unchanged.
 
-`send()` does not put bytes on the wire. It copies them into the kernel's
-socket send buffer and returns how many bytes it accepted. If that buffer is
-nearly full (for example because the peer reads slowly, or because of TCP flow
-control), a blocking `send()` can return a count smaller than requested. That
-is a partial write, and it is not an error. The caller must advance the pointer
-and send the rest. Even when `send()` accepts every byte, that only means the
-kernel took them, not that the peer received them. This gateway uses
-`send_all()`, which loops until every byte is written, retries on `EINTR`, and
-passes `MSG_NOSIGNAL` so that writing to a closed peer returns `EPIPE` instead
-of raising `SIGPIPE`, which would kill the whole process.
+## Secure coding questions
 
-**4. How can the gateway serve several long-lived client connections concurrently?**
+**1. A FIXED field contains only five bytes, but its specification requires six. Why is it unsafe to call `substr(offset, 6)` without first checking the remaining length? Describe a safe bounds check.**
 
-A persistent connection spends most of its time blocked waiting for data, so a
-single thread serving clients one at a time would stall everyone else. This
-gateway uses one thread per connection. The main thread runs only the
-`accept()` loop. For each client it starts a detached `std::thread` that owns
-that client's socket and opens its own dedicated connection to the authorizer.
-Inside each worker, `poll()` waits on both sockets at once, so the worker can
-forward bytes in whichever direction they arrive, at any time. A blocked worker
-blocks only its own session. Workers share no sockets or buffers, so the
-forwarding code needs no mutex; the only shared object is the logger, which has
-its own mutex. Alternatives such as a single thread with `poll`/`epoll` over
-all sockets, or Boost.Asio, scale better to very large numbers of idle
-connections, but one thread per connection is simpler and sufficient here.
-Public test P3 checks this behavior.
+`std::string::substr(pos, n)` does not fail when fewer than `n` bytes remain:
+it silently returns whatever is left, here 5 bytes. It only throws
+`std::out_of_range` when `pos` itself is past the end. If the parser accepts
+those 5 bytes as the 6-byte field, it then advances the cursor as if the field
+were complete, so every later field is read from the wrong position and the
+message is misinterpreted instead of rejected. A short read must be treated as
+a failed parse. The safe check confirms that the exact number of bytes exists
+before reading:
 
-**5. When one authorizer connection fails, what should happen to the other active clients?**
+```cpp
+if (offset > wire.size() || 6 > wire.size() - offset)
+    throw ParseError("truncated field");
+auto value = wire.substr(offset, 6);   // now guaranteed to be 6 bytes
+offset += 6;
+```
 
-Nothing: they must keep working. Each session has its own dedicated authorizer
-connection, so a failure is isolated to that session. If `connect()` to the
-authorizer fails, or the authorizer connection later breaks (`recv()` returns 0
-or an error, or `send()` fails with `EPIPE`/`ECONNRESET`), the worker ends only
-that session and closes both of its sockets, the client and the authorizer, by
-RAII. The gateway process, the listening socket and every other session
-continue untouched. Several things guarantee this: `MSG_NOSIGNAL` and ignoring
-`SIGPIPE` keep a broken socket from killing the process; each worker catches
-all exceptions, so none can reach `std::terminate()`; and `accept()` errors are
-logged and the loop continues. New clients get a new authorizer connection
-attempt, so service resumes automatically once the authorizer is back.
+In this parser every read goes through one helper that performs this check, so
+a 5-byte field always ends in `ParseError`.
+
+**2. Why can `if (offset + length > wire.size())` be an unsafe bounds check when `offset` and `length` use `std::size_t`? Write an equivalent check that avoids integer overflow.**
+
+`std::size_t` is unsigned, and unsigned arithmetic wraps around modulo 2^64
+instead of growing past the maximum. If `length` comes from the sender and is
+huge, `offset + length` can wrap to a small number. For example, with a 6-byte
+payload, `offset = 2` and `length = 2^64 - 2`, the sum is 2^64, which wraps to
+0, and `0 > 6` is false, so the check passes and the parser tries to read far
+past the payload. The safe version never adds:
+
+```cpp
+if (offset > wire.size() || length > wire.size() - offset)
+    throw ParseError("truncated field");
+```
+
+The first condition confirms that `offset` is inside the payload. Only then is
+`wire.size() - offset` computed; it cannot wrap because `offset <= wire.size()`,
+and it is the true number of bytes remaining. The order matters: if the
+subtraction ran first with `offset > wire.size()`, it would wrap to a huge
+value and almost any `length` would pass.
+
+**3. A function copies 24 incoming bytes into `char buffer[16]`. Explain the memory-safety violation and how memory corruption might, under some conditions, lead to arbitrary code execution. Name one coding-level defense.**
+
+The copy writes 8 bytes past the end of the array. That is a buffer overflow:
+the extra bytes overwrite whatever is stored next to `buffer`. If `buffer` is a
+local variable, it lives on the stack next to other local variables and to the
+function's saved return address, the address the processor jumps to when the
+function returns. Because the sender controls the copied bytes, an attacker who
+sends a long enough value can choose what those neighbouring values become.
+If the overwrite reaches the return address, the function "returns" to an
+address chosen by the attacker. That address can point to injected machine
+code or, more often today because data memory is marked non-executable, to a
+chain of code fragments that already exist in the program (code reuse). Whether
+this works depends on what is overwritten and on the protections in place,
+such as stack canaries, ASLR and NX, but the overflow can never be assumed to
+be harmless. Coding-level defense: check the length before copying and reject
+any input longer than the destination, or avoid fixed C arrays entirely and use
+`std::string` or `std::vector` with an explicit, validated length. 
+
+**4. A parser allocates `std::vector<char> buffer(32)` and then calls `std::memcpy(buffer.data(), input, declared_length)`, where `declared_length` comes from the incoming message. Identify the buffer overflow risk and explain which checks must happen before the copy.**
+
+`memcpy` copies exactly `declared_length` bytes and does not know the size of
+either buffer. The length is chosen by the sender, so a value above 32 writes
+past the end of the heap allocation. That can corrupt other objects and the
+memory allocator's own book keeping, causing crashes or wrong data later, or
+opening a path to code execution. A value larger than the real input also makes
+`memcpy` read past the end of the source. Before the copy, the parser must
+check that:
+
+1. `declared_length` was read from a valid, digits-only prefix;
+2. it is not above the specification's maximum for the field;
+3. it is not above the bytes actually remaining in the received input (using
+   the overflow-safe check from question 2);
+4. it is not above the destination size (`declared_length <= buffer.size()`).
+
+If any check fails, the message is rejected. The length is never cut down to
+fit, because that silently accepts a corrupted message. A safer design sizes
+the destination from the validated length, for example by building a
+`std::string` with exactly that many bytes, so the destination cannot be too
+small.
+
+**5. A developer writes `std::printf(received_text)` to log an ISO 8583 field. Explain how an attacker could abuse this format-string injection mistake. Why is `std::printf("%s", received_text)` safer, and what additional precautions are needed when logging untrusted strings?**
+
+The first argument of `printf` is a format string: `printf` treats every `%`
+sequence in it as an instruction and fetches a matching argument. Here the
+sender controls the format. A field containing `%x %x %x %x` makes `printf`
+read and print values from the stack that were never passed, exposing internal
+data and memory addresses that help an attacker defeat ASLR. `%s` dereferences
+whatever it finds as a pointer, which can leak memory or crash the gateway, and
+`%n` writes to memory, which in some cases allows an attacker to modify the
+program. With `std::printf("%s", received_text)` the format is a fixed
+constant owned by the program, and the received text is only data: any `%` in
+it is printed as an ordinary character. When logging untrusted strings:
+
+- escape non-printable bytes, such as `\n`, `\r` and other control
+  characters, for example as `\xNN`, so an attacker cannot inject fake log
+  lines or terminal control sequences;
+- never log raw payment messages, and mask sensitive data such as the card
+  number (for example `539983******7890`); track 2 data, PIN blocks and keys
+  must not be logged at all;
+- limit the logged length, and prefer a type-safe logging API that never
+  interprets its data.
