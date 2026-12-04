@@ -1,6 +1,15 @@
-# Build output
-/gateway
+# CMake build directories
+/build/
+/build-*/
+
+# Local SQLite databases created while testing
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Other build output
 *.o
+*.a
 
 # Python cache created when running the tests
 __pycache__/
