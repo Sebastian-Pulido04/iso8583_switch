@@ -1,7 +1,0 @@
-DAY 4 - COMPLETED PROJECT STATUS
-
-PASS - cmake configure and C++17 build (no warnings with -Wall -Wextra -Wpedantic -Wconversion).
-PASS - ctest Day 3 parser regression (1/1).
-PASS - Day 3 TCP mock-authorizer regression (3/3): fragmented frames, persistent session, five simultaneous sessions.
-PASS - tools/init_database.py: creates the WAL SQLite database and exact schema.
-PASS - Day 4 public persistence suite (6/6): authorized, declined, pending, network, reversal, parallel.

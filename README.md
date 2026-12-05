@@ -1,400 +1,348 @@
-# ISO 8583 Transaction Persistence (Week 10, Day 4)
+# Local Policy Enforcement (Week 10, Day 5)
 
-The Day 3 TCP gateway and NIBSS parser, extended to record financial
-transaction attempts and their outcomes in a SQLite database.
+The supplied Boost.Asio gateway, extended with local pre-authorization checks.
 
-Each financial request creates one business record with status `PENDING`; the
-matching response updates that same record with the authorizer's outcome.
-Requests and responses are correlated by STAN (DE11), RRN (DE37) and
-transaction date (from DE13), never by TCP connection.
+Every complete 0100/0200 request is checked **before any of its bytes go
+upstream**:
 
-The gateway is still a transparent, bidirectional proxy: it never modifies,
-rejects or generates ISO 8583 messages. Persistence is best effort: if the
-database fails, the original bytes are forwarded anyway.
+- an eligible request is forwarded **unchanged** and the authorizer still makes
+  the final decision;
+- a request that fails a rule gets a gateway-generated 0110/0210 with the
+  matching DE39, and the authorizer receives **zero bytes** for it.
+
+Both outcomes are recorded in the SQLite `transactions` table. Advice (0220),
+reversals (0420) and network messages keep the Day 4 forwarding behavior.
+
+## Decision contract
+
+Rules run in this order, and the first rule that fails decides the response:
+
+| Order | Check | Pass condition | DE39 on failure |
+|---|---|---|---|
+| 0 | Required fields | DE2, DE4 and DE42 present; DE4 is 12 digits | `30` format error |
+| 1 | Amount (DE4) | integer minor units strictly below 1,000,000 | `61` |
+| 2 | PAN (DE2) | 12 to 19 digits and a valid Luhn checksum | `14` |
+| 3 | Merchant (DE42) | the 15-character identifier is in `authorized_merchants` | `03` |
+| — | Merchant lookup fails (no database, SQL error) | technical failure, **not** "unregistered" | `96` |
+| — | All checks pass | forward; the authorizer decides | upstream code |
+
+The local reply echoes DE3, DE4, DE7, DE11, DE12, DE13, DE37, DE41, DE42 and
+DE49 from the request and adds DE39. It never echoes the PAN.
 
 ## Repository layout
 
 ```
 .
-├── CMakeLists.txt                build (adds the persistence library)
 ├── README.md
-├── TEST_STATUS.txt               current test status
-├── schema.sql                    transactions table + correlation index (starter)
-├── include/
-│   ├── database.hpp              RAII SQLite wrapper interface (starter, unchanged)
-│   ├── financial_event.hpp       NEW: ISO message -> business event mapping
-│   ├── transaction_store.hpp     NEW: per-worker persistence (SQL)
-│   ├── session.hpp               worker session (adds its database store)
-│   └── gateway.hpp, iso8583_parser.hpp, logger.hpp   (starter, unchanged)
-├── src/
-│   ├── database.cpp              the SQLite wrapper (Tasks 1 and 2)
-│   ├── financial_event.cpp       NEW (Task 3)
-│   ├── transaction_store.cpp     NEW (Tasks 2 and 4)
-│   ├── session.cpp               gateway integration (Task 5)
-│   ├── main.cpp                  database initialization at startup
-│   └── gateway.cpp, iso8583_parser.cpp, logger.cpp   (starter, unchanged)
-├── tools/
-│   ├── init_database.py          creates an empty database (starter)
-│   └── run_public_tests.sh       builds and runs every public suite (starter)
-└── tests/
-    ├── test_parser.cpp                   Day 3 parser regression (starter)
-    ├── test_gateway_integration.py       Day 3 TCP regression (starter)
-    └── public/test_persistence.py        Day 4 public acceptance tests (starter)
+├── .gitignore
+├── public_tests/
+│   ├── README.md
+│   └── test_day05_gateway.py          Day 5 public acceptance tests (starter)
+└── day05_codec_only/
+    ├── CMakeLists.txt                 adds the gateway_core library
+    ├── schema.sql                     transactions + authorized_merchants (starter)
+    ├── include/ and src/
+    │   ├── policy.*                   NEW: the decision contract, pure functions
+    │   ├── framing.*                  NEW: 2-byte length-prefixed framing
+    │   ├── gateway_config.*           NEW: timeouts, limits and database path from the environment
+    │   ├── financial_event.*          Day 4: ISO message -> business event mapping
+    │   ├── transaction_store.*        Day 4 store + merchant lookup + local declines
+    │   ├── session.*                  REWRITTEN: frame-based session with policy, timing and backpressure
+    │   ├── main.cpp                   configuration report and database preparation at startup
+    │   ├── logger.cpp                 replaced by the logger supplied for Day 5
+    │   └── gateway.*, iso8583_parser.*, database.*   (starter, unchanged)
+    ├── tools/init_database.py         creates an empty database (starter)
+    └── tests/                         starter regression suites (ctest)
 ```
 
 ## Dependencies
 
 - Linux
 - CMake 3.16 or newer
-- A C++17 compiler (`g++` 7 or newer, or `clang++` 5 or newer)
-- SQLite 3 development files (Ubuntu/Debian: `libsqlite3-dev`)
-- Boost headers, for Boost.Asio (Ubuntu/Debian: `libboost-dev`)
-- Python 3.9 or newer, for the database tool and the tests (standard library only)
+- A C++17 compiler
+- SQLite 3 development files (`libsqlite3-dev`)
+- Boost headers, for Boost.Asio (`libboost-dev`)
+- Python 3.9 or newer, standard library only, for the tests
 
 ```sh
 sudo apt install build-essential cmake libsqlite3-dev libboost-dev python3
 ```
 
-Tested with CMake 3.28.3, g++ 13.3.0, SQLite 3.45.1, Boost 1.83 and
-Python 3.13 on Ubuntu 24.04 (x86_64).
+Tested with CMake 3.28.3, g++ 13.3.0, Boost 1.83, SQLite 3.53 and Python 3.13
+on Ubuntu 24.04 (x86_64).
 
 ## Build
 
-From a clean clone, in the repository root:
+From the repository root:
 
 ```sh
+cd day05_codec_only
 cmake -S . -B build -DBUILD_TESTING=ON
 cmake --build build -j2
 ```
 
-The build produces no warnings with `-Wall -Wextra -Wpedantic -Wconversion`.
-The gateway executable is created at **`build/gateway`**.
-
-## Initialize an empty database
-
-```sh
-python3 tools/init_database.py --db /tmp/day04.sqlite --reset
-```
-
-`--reset` deletes that file first (test databases only). Without `--reset` the
-command is idempotent and keeps existing rows.
-
-The gateway also creates the table, the index and WAL mode itself at startup
-if they are missing (`CREATE TABLE IF NOT EXISTS`), so pointing it at a new,
-empty path works too.
+The new code builds with no warnings under
+`-Wall -Wextra -Wpedantic -Wconversion`. The executable is
+`day05_codec_only/build/gateway`.
 
 ## Run
 
 ```sh
-ISO8583_DB_PATH=/tmp/day04.sqlite ./build/gateway 127.0.0.1:8500 127.0.0.1:8501
+python3 day05_codec_only/tools/init_database.py --db /tmp/day05.sqlite --reset   # optional
+ISO8583_DB_PATH=/tmp/day05.sqlite ./day05_codec_only/build/gateway 127.0.0.1:8500 127.0.0.1:8501
 ```
 
-- Argument 1: address and port the gateway listens on.
-- Argument 2: address and port of the authorizer.
-- `ISO8583_DB_PATH`: the SQLite file shared by every worker. If it is not
-  set, the gateway runs as a plain proxy without persistence and says so in
-  its log.
+The command line is unchanged: the gateway takes the listen address and the
+authorizer address. The rest is configured through environment variables:
 
-Logs go to standard error. They never contain field values such as the PAN;
-for example:
+| Variable | Default | Meaning |
+|---|---|---|
+| `ISO8583_DB_PATH` | none | SQLite file shared by all workers |
+| `ISO8583_UPSTREAM_TIMEOUT_MS` | 10000 | wait for an authorizer response, and for the connect to it (1–600000) |
+| `ISO8583_DB_BUSY_TIMEOUT_MS` | 1000 | maximum wait for a locked database (1–600000) |
+| `ISO8583_MAX_QUEUED_BYTES` | 1048576 | per-socket output queue limit before reads pause (64 KiB–64 MiB) |
+
+An invalid value falls back to its default, and the gateway logs a warning.
+
+At startup the gateway creates the tables and the ten authorized merchants if
+they are missing, and turns on WAL mode. Existing rows are kept, so a new,
+empty path works. Without `ISO8583_DB_PATH`, merchants cannot be verified, so
+every 0100/0200 is declined with `96`.
+
+Logs go to standard error and never contain the PAN, amounts or raw message
+bytes. A real session with one allowed request and one Luhn failure:
 
 ```
-[gateway] Persistence enabled: database /tmp/day04.sqlite
-[gateway] Listening on 127.0.0.1:8500
-[gateway] request ISO8583 MTI=0100 fields=11
-[gateway] request AUTHORIZATION: inserted PENDING
-[gateway] response ISO8583 MTI=0110 fields=11
-[gateway] response AUTHORIZATION: completed
+[...] [gateway] config: database=/tmp/day05.sqlite upstream_timeout_ms=10000 db_busy_timeout_ms=1000 max_queued_bytes=1048576
+[...] [gateway] database ready
+[...] [gateway] Listening on 127.0.0.1:8500
+[...] [gateway] authorizer connected in 0.095 ms
+[...] [gateway] request ISO8583 MTI=0100 fields=11
+[...] [gateway] request MTI=0100 STAN=100001 passed local policy (checked in 0.355 ms); forwarding
+[...] [gateway] request AUTHORIZATION: inserted PENDING
+[...] [gateway] response ISO8583 MTI=0110 fields=11
+[...] [gateway] response MTI=0110 STAN=100001 DE39=00 relayed forwarded_ms=1.750 upstream_ms=0.128
+[...] [gateway] response AUTHORIZATION: completed
+[...] [gateway] request ISO8583 MTI=0100 fields=11
+[...] [gateway] request MTI=0100 STAN=100002 declined locally: invalid_pan DE39=14 local_reject_ms=0.024
+[...] [gateway] request AUTHORIZATION: recorded DECLINED DE39=14
+[...] [gateway] session closed after 3.035 ms: requests=2 forwarded=1 declined_locally=1 responses=1 timeouts=0 late_responses=0 unanswered=0
 ```
 
 ## Tests
 
+### Day 5 public acceptance tests
+
+From the repository root, after building:
+
 ```sh
+for c in allowed amount luhn merchant fragments precedence missing bad_bitmap; do
+  python3 public_tests/test_day05_gateway.py --gateway ./day05_codec_only/build/gateway --case $c
+done
+```
+
+Running the script without `--case` runs every scenario.
+
+**Result: 8/8 pass.** They also pass with the gateway built under
+AddressSanitizer + UndefinedBehaviorSanitizer and under ThreadSanitizer,
+with no reports.
+
+### Starter regression suites (ctest)
+
+```sh
+cd day05_codec_only
 ctest --test-dir build --output-on-failure
-python3 tests/test_gateway_integration.py --gateway ./build/gateway
-python3 tests/public/test_persistence.py --gateway ./build/gateway
 ```
 
-or all at once: `bash tools/run_public_tests.sh`.
+**Result: 13/15 pass.** The two failures are expected; they follow from the
+Day 5 contract, not from a bug:
 
-Results:
+| Test | What it sends | Why it now fails |
+|---|---|---|
+| `persistence_network` | the course "heartbeat" `0800000000000000000`, a bitmap one character short, and expects it echoed through | Day 5 forbids forwarding unparseable ISO 8583 (public case `bad_bitmap`), so the frame is dropped and the session closed |
+| `proxy_tcp_integration` | a `0200` with only DE3 and the same malformed heartbeat, and expects both forwarded | the `0200` is now a policy request missing DE2/DE4/DE42 and has no STAN/RRN, so no reliable reply can be built and the session is closed; the heartbeat is unparseable as above |
 
-```
-100% tests passed, 0 tests failed out of 1
-
-PASS persistent framed messages + fragmented TCP + malformed sign-on forwarded
-PASS five simultaneous sessions, 15 complete request/response exchanges
-PASS real gateway parsed valid traffic and diagnosed malformed heartbeat
-
-PASS authorized
-PASS declined
-PASS pending
-PASS network
-PASS reversal
-PASS parallel
-PUBLIC: 6/6 scenarios passed
-```
-
-## Inspect the database
-
-With the `sqlite3` command-line tool:
-
-```sh
-sqlite3 /tmp/day04.sqlite \
-  "SELECT id, stan, rrn, transaction_date, operation, status, outcome_code
-   FROM transactions ORDER BY id DESC LIMIT 20;"
-```
-
-or with Python only:
-
-```sh
-python3 -c "import sqlite3; [print(r) for r in sqlite3.connect('/tmp/day04.sqlite').execute(
-  'SELECT id, stan, rrn, transaction_date, operation, status, outcome_code FROM transactions ORDER BY id')]"
-```
+The Day 4 tests that send valid messages (authorized, declined, pending,
+reversal, parallel), the parser and composer tests, and the SQLite wrapper
+tests all pass.
 
 ## Design
 
-```
-bytes TCP ─► framing (session) ─► parser ─► mapping (financial_event) ─► store (transaction_store) ─► SQLite
-             where a message ends  where each   what it means for the       how it is written
-                                   field ends   business
-```
+**Framing.** Bytes from either peer are buffered until `take_frame` finds a
+complete frame. A frame split across reads waits for the rest, and several
+frames in one read are handled one by one. Three cases close the session
+without forwarding anything:
 
-### Task 1 and 2: the SQLite wrapper (`database.cpp`)
+- a zero length header;
+- a valid frame whose content is not parseable ISO 8583;
+- a policy failure with no STAN/RRN to correlate a reply.
 
-Three RAII classes own the three SQLite resources:
+A partial frame left at end of connection is dropped. Each of these cases
+writes one sanitized log line.
 
-| Class | Owns | Released by |
-|---|---|---|
-| `Database` | a connection (`sqlite3*`) | `sqlite3_close_v2()` in the destructor |
-| `Statement` | a prepared statement (`sqlite3_stmt*`) | `sqlite3_finalize()` in the destructor |
-| `Transaction` | an open transaction | `ROLLBACK` in the destructor unless committed |
+**Routing.** Forwarded requests are sent as the **original bytes**, never
+re-encoded. Re-encoding could alter what the terminal sent, which would break
+anything computed over the original bytes, such as a MAC.
 
-- **Opening:** `sqlite3_open_v2(READWRITE | CREATE)`; a failed open still
-  closes the handle SQLite allocated. Every connection sets a bounded busy
-  timeout of 5000 ms and `PRAGMA foreign_keys = ON`. Because a throwing
-  constructor never runs its destructor, a failure after the open closes the
-  connection before rethrowing. An empty path is rejected, because SQLite
-  would otherwise silently open a private temporary database.
-- **Closing:** `sqlite3_close_v2()` cannot be refused by statements that are
-  still alive (plain `sqlite3_close()` would return `SQLITE_BUSY` and leak the
-  connection, which a destructor cannot report).
-- **Preparing:** `sqlite3_prepare_v2()` compiles only the first statement;
-  any non-whitespace text left in its tail is rejected, so one `prepare()` can
-  never hide a second statement. Empty SQL is rejected too.
-- **Binding:** by position (1-based, range-checked) or by name
-  (`sqlite3_bind_parameter_index()`; unknown names are an error instead of a
-  silently unbound NULL). Text is bound with its exact length and
-  `SQLITE_TRANSIENT`, so SQLite copies it immediately; an empty
-  `std::string_view` is stored as `''`, not NULL.
-- **Stepping:** `step()` returns `true` for `SQLITE_ROW`, `false` for
-  `SQLITE_DONE`, and throws `DatabaseError` for anything else, including
-  `database is locked` after the busy timeout.
-- **Reading:** column indices are 0-based and range-checked; reading is only
-  allowed while a row is available. Text is copied out with its exact byte
-  length; `column_is_null()` tells NULL from an empty string.
-- **Reset:** `sqlite3_reset()` plus `sqlite3_clear_bindings()`, so a reused
-  statement never runs with a value left over from the previous message.
-- **Moves:** each class has exactly one owner. Move assignment first releases
-  what it owns (finalize, or roll back), so nothing leaks or is freed twice.
-- **Transactions:** `begin_transaction()` runs `BEGIN IMMEDIATE`, which takes
-  the write lock at the start. `commit()` marks the guard inactive only after
-  `COMMIT` succeeds, so a failed commit is still rolled back. The destructor
-  rolls back only if a transaction is really open
-  (`sqlite3_get_autocommit()`), since SQLite rolls back by itself after some
-  errors.
-- `execute_trusted()` (`sqlite3_exec()`) is only used for fixed,
-  application-controlled SQL: schema, `PRAGMA`, `BEGIN`, `COMMIT`, `ROLLBACK`.
-  Every value from a message is bound through a prepared statement; no ISO
-  field is ever concatenated into SQL.
+**Write order.** The order is chosen by what each write protects:
 
-### Task 3: financial event mapping (`financial_event.cpp`)
+- *Request forwarded upstream:* the PENDING row is written first, then the
+  frame is sent. Money can move once the bytes leave, so evidence must exist
+  first.
+- *Local decline:* the reply is sent first, then the DECLINED row is written.
+  Nothing moved upstream, and the decision is already made.
+- *Authorizer response:* the response is relayed to the client first, then the
+  row is updated. If the update fails, the row honestly stays PENDING.
 
-`map_financial_event()` turns a parsed message into the business data of one
-row, and nothing else:
+**Writes.** Each socket has an output queue with a single `async_write` in
+flight, so frames never interleave.
 
-| MTI | Role | `operation` |
-|---|---|---|
-| 0100 / 0110 | request / response | `AUTHORIZATION` |
-| 0200 / 0210 | request / response | `FINANCIAL` |
-| 0220 / 0230 | request / response | `ADVICE` |
-| 0420 / 0430 | request / response | `REVERSAL` |
+**Backpressure.** While either queue holds more than `ISO8583_MAX_QUEUED_BYTES`,
+the session stops reading from both peers. TCP flow control then slows the
+sender down instead of growing gateway memory. Reading resumes as the queue
+drains. Nothing is rejected: requests are delayed, not refused.
 
-Any other MTI (0800/0810 network management, repeats, unknown values) is not
-a financial event and creates no row.
+**Timing.** All durations use `std::chrono::steady_clock`; database
+timestamps use the wall clock. Two latencies are logged:
 
-| Column | Source |
-|---|---|
-| `stan` | DE11, 6 digits (required) |
-| `rrn` | DE37, 12 characters (required) |
-| `transaction_date` | DE13 `MMDD` + year from the current UTC date, `YYYY-MM-DD` (required) |
-| `amount_minor` | DE4, 12 digits, as an integer in minor units (NULL if absent) |
-| `currency` | DE49, 3 digits (NULL if absent) |
-| `merchant_ref` | DE42, right-trimmed (NULL if absent or blank) |
-| `cardholder_ref` | always NULL |
-| `outcome_code` | DE39 of the response, as received (required in responses) |
-| `created_at`, `completed_at` | UTC ISO-8601, e.g. `2026-12-03T19:25:07Z` |
+- `local_reject_ms`: from the complete request frame to the local reply being
+  queued;
+- `forwarded_ms`: from the complete request frame to the upstream response
+  being sent back to the client. `upstream_ms` shows the part spent waiting
+  for the authorizer.
 
-- **Year resolution:** DE13 has no year. The date used is the most recent
-  occurrence of that MMDD that is not later than tomorrow (one day of clock
-  skew). So `1231` received on January 1 belongs to the previous year, `0101`
-  received at 23:59 on December 31 to the next one, and `0101` received in
-  July to the January 1 that already passed. Invalid dates (`1301`, `0431`)
-  and a `0229` with no leap day in the last year are rejected.
-- **Unreliable data:** a financial message with a missing or malformed STAN,
-  RRN or DE13, a malformed amount or currency, or a response without DE39,
-  is logged and not recorded, so no row is fabricated. A response without
-  DE39 does not mark the row DECLINED: its outcome is unknown, so it stays
-  PENDING.
-- **Sensitive data:** the event structure has no field for the PAN, Track 2,
-  PIN block, DE55 or the raw wire, so they cannot be stored by mistake.
+**Timeouts.**
+- *Connect:* asynchronous and bounded by the upstream timeout. The starter's
+  version was blocking.
+- *Upstream response:* each forwarded request has its own timer. When it
+  expires, the gateway only logs "outcome unknown". It sends nothing to the
+  client and does not change the row. The terminal's own timeout and reversal
+  resolve the uncertainty. A late response is still relayed and recorded,
+  because it is the real decision.
+- *Database waits:* bounded by `PRAGMA busy_timeout`.
 
-### Task 4: correlation (`transaction_store.cpp`)
+**Isolation.** Each client has its own worker thread, `io_context`, authorizer
+connection and SQLite connection. A failure closes only that session.
 
-One business operation is identified by **STAN + RRN + transaction_date +
-operation**. The operation keeps a reversal apart from the purchase it
-reverses, even when both carry the same STAN and RRN. There is no global
-UNIQUE constraint on STAN/RRN, and the same values on another date are a
-different operation.
+## Decisions beyond the worksheet
 
-- **Request:** in one `BEGIN IMMEDIATE` transaction, look for the operation;
-  if it already exists, it is a duplicate and nothing is written; otherwise
-  insert a `PENDING` row. Running both steps in one write transaction means
-  two workers receiving the same duplicate at the same time cannot both
-  insert it.
-- **Response:** in one `BEGIN IMMEDIATE` transaction, look for the matching
-  `PENDING` rows (`LIMIT 2`):
-  - exactly one: `UPDATE ... WHERE id = :id AND status = 'PENDING'` with
-    `APPROVED` (DE39 `00`) or `DECLINED` (any other DE39), the outcome code
-    and `completed_at`, then verify that `changes() == 1` before `COMMIT`;
-  - none, but the operation exists: a duplicate response, ignored, so a
-    completed outcome is never overwritten;
-  - none at all: a response without a recorded request; no row is created;
-  - more than one: ambiguous; nothing is changed rather than guessing.
-- **No response:** the row simply stays `PENDING`. A timeout is never
-  recorded as a decline.
-- Every value is bound by name (`:stan`, `:rrn`, `:day`, `:operation`, ...).
-  Statements are prepared once per worker and reused with `reset()`.
+- A PAN must have 12 to 19 digits before the Luhn check.
+- A DE4 that is not 12 digits is answered with `30`, as a format error, and is
+  not treated as an amount over the limit.
+- A missing or failing database is a technical failure in both directions: it
+  never becomes `03`, and it never lets a request through (fail-closed, `96`).
+- Requests are correlated with their responses by expected response MTI +
+  STAN + RRN, so a `0200` and its `0420` reversal never match each other's
+  responses.
 
-### Task 5: gateway integration and concurrency (`session.cpp`, `main.cpp`)
+## Known limitations
 
-- `main()` reads `ISO8583_DB_PATH` and, once, creates the schema and enables
-  WAL mode. A failure is logged and the gateway keeps running.
-- Each client session runs in its own thread with its own `io_context`. Its
-  `Session` owns a `TransactionStore`, opened on the first financial message:
-  one SQLite connection per worker, all on the same file. Both directions of
-  a session are handled by that one thread, so the store is never shared
-  between threads and needs no mutex.
-- **Ordering:** a request is recorded **before** it is forwarded, so its
-  `PENDING` row exists before the authorizer can answer, even when the
-  answer comes back through another connection. A response is forwarded
-  **first** and recorded after the write completes, so a slow or locked
-  database never delays the reply to the client. A response is recorded even
-  if the client has already disconnected.
-- **Failures:** mapping errors and database errors (including a lock held
-  beyond the 5-second busy timeout) are caught, logged without field values,
-  and never stop forwarding or change a row's outcome. In the worst case, a
-  locked database delays a request by the bounded busy timeout.
-- Messages that cannot be parsed, and network traffic such as the malformed
-  0800 heartbeat, are forwarded unchanged and create no row.
+- **Logging is synchronous.** If standard error stops accepting data (an
+  undrained pipe, a full disk), logging blocks the session thread. A
+  production gateway would log through a bounded asynchronous queue.
+- **Late-response bookkeeping is per session.** Requests that time out are
+  remembered until their response arrives or the session ends. A very long
+  session with an authorizer that never answers would grow that map.
+- **Network messages are not policy-checked.** An unparseable network
+  message, like the course heartbeat, is not forwarded.
 
-## SQL and relational database questions
+## Questions
 
-**1. What is SQL injection? Explain the difference between the SQL statement and its bound parameter values, and why parameterized queries protect against this vulnerability.**
+**1. Why can a gateway reject a request locally while an upstream authorization remains necessary for allowed requests?**
 
-SQL injection happens when a program builds a query by concatenating
-untrusted input into the SQL text, so the input can change the query's
-structure instead of being treated as a value. For example,
-`"SELECT * FROM transactions WHERE rrn = '" + rrn + "'"` with the input
-`' OR '1'='1` becomes
-`SELECT * FROM transactions WHERE rrn = '' OR '1'='1'`, which returns every
-row; other inputs could change or delete data. The root problem is that code
-and data travel in the same string, and the database cannot tell which part
-the developer wrote. A parameterized query separates them: the SQL statement
-is fixed text written by the developer, with placeholders such as `:rrn` or
-`?`, and it is compiled (prepared) before any value is supplied. The values
-are then bound to the placeholders through a separate API call. Because the
-statement's structure is already decided, a bound value is only ever data:
-quotes, `OR`, `--` or `;` inside it are ordinary characters compared or
-stored literally, never parsed as SQL. Parameterized queries are therefore a
-structural defense, unlike escaping, which tries to clean every input
-correctly and can be forgotten or done incompletely.
+The local checks are necessary conditions, not sufficient ones. Each one uses
+only the message itself and data the gateway owns:
 
-**2. Explain the purpose of a primary key and a foreign key in a relational database. Give an example of how each could be used in a transaction-processing system.**
+- the amount ceiling;
+- the PAN's Luhn checksum;
+- the merchant registry.
 
-A primary key uniquely identifies each row of a table. It cannot be NULL and
-no two rows can share it, so every row can be referenced unambiguously and
-the database can find it quickly. In a transaction-processing system,
-`transactions.id` is a primary key: every recorded transaction attempt has
-its own id, so a later operation such as completing it with its response, or
-an audit, refers to exactly one row, even if business values like STAN and
-RRN are reused on different days. A foreign key is a column whose values must
-match a primary (or unique) key in another table, or in the same table. It
-expresses a relationship and lets the database enforce referential
-integrity: it rejects a value that points to a row that does not exist, and
-it can prevent deleting a row that others still reference. For example, a
-`transactions.terminal_id` column could be a foreign key to
-`terminals.terminal_id`, so the database refuses to record a transaction from
-an unregistered terminal. Likewise, a reversal row could carry an
-`original_transaction_id` that is a foreign key to `transactions.id`, so
-every reversal must point to an existing original purchase.
+If any of them fails, the transaction cannot be valid whatever the issuer
+would say. So the gateway can answer immediately and save the round trip, the
+upstream load and the cost of sending a request that is certain to fail.
+Passing those checks proves much less: the message is well formed and comes
+from an eligible merchant. Only the issuer, through the authorizer, knows
+whether the account exists and is open, whether funds or credit are
+available, and what its fraud, PIN and limit controls say. A "no" can
+sometimes be proven locally, but a "yes" always needs the party that holds
+the account. That is why an allowed request is forwarded unchanged and the
+authorizer's DE39 is final.
 
-**3. A transaction requires two related database updates, but the second one fails. Explain atomicity and how COMMIT and ROLLBACK preserve a consistent result.**
+**2. Explain how backpressure differs from a transaction policy check.**
 
-Atomicity means that all the operations of a database transaction are
-treated as one indivisible unit: either all of them take effect, or none of
-them do. There is never a permanent state in which only some of them were
-applied. For example, recording a payment might require inserting the
-transaction row and also updating the merchant's daily total. If the insert
-succeeds and the update fails, keeping only the insert would leave the data
-inconsistent: the transaction exists, but the total does not include it.
-With a transaction, the application starts with `BEGIN`, performs both
-updates, and only if both succeed issues `COMMIT`, which makes all the
-changes permanent and visible to other users at once. If any step fails, the
-application issues `ROLLBACK`, which discards every change made since
-`BEGIN`, returning the database to its state before the transaction. Other
-users never see the intermediate state. In this project the C++ `Transaction`
-guard rolls back automatically in its destructor unless `commit()` succeeded,
-so an exception between the two updates can never leave half of the work
-saved.
+A policy check is a business decision about one transaction. It reads the
+message content (amount, PAN, merchant) and gives a final answer: a DE39 sent
+to the client and a DECLINED row in the database.
 
-**4. Two database clients read the same record and both attempt to update it. What is a lost update? Explain one database-level method of preventing it.**
+Backpressure is flow control on a connection. It never looks at message
+content, only at resource usage: here, the bytes waiting in a session's
+output queues. When a queue exceeds its limit, the gateway simply stops
+reading from that connection, and TCP's own flow control pushes the pause
+back to the sender. Nothing is declined, no response is generated and
+nothing is recorded. The requests wait and are processed normally once the
+queue drains.
 
-A lost update happens when two clients perform a read-modify-write on the
-same record at the same time. Both read the same old value, each computes a
-new value from it, and each writes its result; the second write silently
-replaces the first, so the first client's change is lost even though no
-operation reported an error. For example, if a balance is 100 and two clients
-each read 100 and add 10, both write 110, while the correct result is 120.
-One database-level prevention is a conditional, atomic update that makes the
-database check the expected state and apply the change in a single statement,
-then verifying how many rows changed. For example,
-`UPDATE accounts SET balance = balance + 10 WHERE id = :id` computes the new
-value inside the database, so there is no gap between the read and the write.
-For state changes, `UPDATE transactions SET status = 'APPROVED' WHERE id = :id
-AND status = 'PENDING'` only succeeds for the first client: a second client
-finds that the row is no longer PENDING, its update changes 0 rows, and it
-knows that it must not overwrite the result. Other database-level methods are
-locking (for example `SELECT ... FOR UPDATE`, or `BEGIN IMMEDIATE` in SQLite,
-so only one writer at a time can run the read-modify-write) and optimistic
-concurrency with a version column that each update checks and increments.
+So policy decides *whether* a transaction may proceed, and backpressure
+decides *when* the gateway can accept more work. Mixing them would be wrong
+in both directions. Turning a full queue into declines would report a
+capacity problem as a business decision. Without backpressure, one client
+that does not read its responses could make the gateway buffer without limit
+until the process runs out of memory, taking every other session with it.
 
-**5. A database contains millions of transaction records. Explain how an index can speed up searches by a transaction reference and date, and identify one cost of maintaining indexes.**
+**3. Why should policy evaluation return an explicit result and reason instead of mixing database writes into every rule?**
 
-Without an index, a query such as
-`SELECT ... WHERE rrn = :rrn AND transaction_date = :day` forces the database
-to read every row and test the condition (a full table scan), so the cost
-grows with the size of the table: millions of rows are read to find one. An
-index is a separate, ordered data structure, usually a B-tree, that stores
-the values of the indexed columns together with a pointer to each row. Like
-the index of a book, it lets the database jump directly to the matching
-entries: searching a balanced B-tree takes a logarithmic number of steps, so
-a few page reads are enough even with millions of rows, and the database then
-fetches only the matching rows. A composite index on
-`(rrn, transaction_date)` keeps the entries sorted by reference and then by
-date, so it serves searches by reference and date together, and also by
-reference alone (its leading column), but not efficiently by date alone. One
-cost is that every index must be kept up to date: each `INSERT`, `UPDATE` of
-an indexed column and `DELETE` also modifies every index on the table, which
-makes writes slower. Indexes also take additional disk space and memory, so
-only the columns that real queries search on should be indexed.
+`evaluate_request` returns a `Decision`: forward or decline, a reason such
+as `amount_limit`, and the DE39. It writes nothing. This separation helps in
+several ways.
+
+- **Testing:** the rules can be unit-tested with plain inputs, with no
+  sockets or database, including the order of precedence.
+- **Precedence:** rule order lives in one place and the first failure clearly
+  wins. If every rule wrote its own row, a request failing several rules
+  could produce several writes, or a write followed by an exception, leaving
+  partial or inconsistent records.
+- **Side effects:** the caller performs exactly one, at the right moment. For
+  a local decline, that means after the reply is sent, so a slow database
+  never delays the client. The write path also handles retries, duplicates
+  and an existing PENDING row in one place.
+- **Logging and auditing:** the explicit reason can be logged and audited
+  safely, with no message content attached.
+- **Data access:** the merchant lookup is injected as a function with three
+  results, so a database failure stays a distinct outcome instead of being
+  hidden inside a rule.
+
+**4. What is the risk of treating an SQL lookup failure as "merchant not registered"?**
+
+It turns a technical fault into a false business fact. During a database
+outage, a locked file or a schema error, every legitimate merchant would be
+declined with `03`, "invalid merchant". The consequences:
+
+- the records would claim those merchants are not authorized;
+- terminals and acquirers might treat the merchant as misconfigured;
+- the outage would be hidden behind what looks like normal business
+  declines, so no one would be alerted to fix it;
+- the wrong reason would be stored permanently in the transaction history.
+
+The opposite shortcut, letting the request through when the lookup fails, is
+worse: an unregistered merchant would reach the authorizer. The gateway
+therefore distinguishes three outcomes: registered, not registered, and
+unavailable. An unavailable lookup fails closed with `96` (system
+malfunction), which tells the terminal the problem is technical and
+retryable. It is logged as a database error.
+
+**5. Why is a monotonic clock preferable to wall-clock time when measuring gateway latency?**
+
+A latency is the difference between two instants, so the clock must advance
+steadily. The wall clock (`system_clock`) can be stepped by NTP, changed by
+an administrator, or corrected after a virtual machine resumes. A request
+measured across a backward step of two seconds would show a negative
+latency, and a forward step would inflate it.
+
+Timeouts are affected the same way. A deadline set on wall-clock time would
+fire late after a backward step and early after a forward step, possibly
+abandoning a transaction that was about to be answered. A monotonic clock
+(`steady_clock`) only counts elapsed time and never goes backwards, so
+durations and timeouts stay correct whatever happens to the time of day. The
+wall clock is still the right tool for timestamps a person reads, such as
+`created_at` and `completed_at`. The gateway uses each clock only for its
+own job.

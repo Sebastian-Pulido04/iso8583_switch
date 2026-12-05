@@ -1,4 +1,5 @@
 #include "gateway.hpp"
+#include "gateway_config.hpp"
 #include "logger.hpp"
 #include "transaction_store.hpp"
 #include <boost/asio.hpp>
@@ -22,21 +23,32 @@ payment_gateway::Gateway::tcp::endpoint parse_endpoint(const std::string& text) 
     return {address,static_cast<unsigned short>(port)};
 }
 
-// Day 4: prepare the shared database once, before any worker starts. A
-// failure here never stops the gateway: it keeps forwarding, and each worker
-// retries opening the database when it sees a financial message.
-void initialize_persistence() {
-    const auto& path = payment_gateway::database_path_from_environment();
-    if (!path) {
-        payment_gateway::log("Persistence disabled: ISO8583_DB_PATH is not set");
+// Day 5: report the effective configuration once, before any worker starts.
+void log_configuration() {
+    const auto& config=payment_gateway::gateway_config();
+    for(const auto& warning:config.warnings) payment_gateway::log("config warning: "+warning);
+    payment_gateway::log(std::string("config: database=")+(config.database_path?*config.database_path:"(none)")+
+        " upstream_timeout_ms="+std::to_string(config.upstream_timeout.count())+
+        " db_busy_timeout_ms="+std::to_string(config.database_busy_timeout.count())+
+        " max_queued_bytes="+std::to_string(config.max_queued_bytes));
+}
+
+// Creates the tables, the authorized merchants and WAL mode if they are
+// missing (idempotent: existing rows are kept). Failing here does not stop
+// the gateway: every worker retries its own connection, and until the
+// database works, merchant checks fail closed with DE39 96.
+void prepare_database() {
+    const auto& config=payment_gateway::gateway_config();
+    if(!config.database_path) {
+        payment_gateway::log("no ISO8583_DB_PATH: merchants cannot be verified, 0100/0200 requests will be declined with 96");
         return;
     }
     try {
-        payment_gateway::TransactionStore::initialize(*path);
-        payment_gateway::log("Persistence enabled: database " + *path);
-    } catch (const std::exception& error) {
-        payment_gateway::log(std::string("Persistence: cannot initialize database (") + error.what() +
-                             "); forwarding continues");
+        payment_gateway::TransactionStore::initialize(*config.database_path,config.database_busy_timeout);
+        payment_gateway::log("database ready");
+    }
+    catch(const std::exception& error) {
+        payment_gateway::log(std::string("database not ready (")+error.what()+"); merchant checks fail closed until it is");
     }
 }
 }
@@ -45,7 +57,8 @@ int main(int argc,char* argv[]) {
     try {
         const auto listen_address=parse_endpoint(argv[1]);
         const auto authorizer_address=parse_endpoint(argv[2]);
-        initialize_persistence();
+        log_configuration();
+        prepare_database();
         payment_gateway::Gateway gateway(listen_address,authorizer_address);
         gateway.run();
     }

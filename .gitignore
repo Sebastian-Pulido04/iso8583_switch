@@ -1,6 +1,6 @@
 # CMake build directories
-/build/
-/build-*/
+build/
+build-*/
 
 # Local SQLite databases created while testing
 *.sqlite
