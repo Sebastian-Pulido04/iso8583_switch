@@ -6,12 +6,20 @@ build-*/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.db
+
+send_request.py
+
+# GDB history and core dumps
+.gdb_history
+core
+core.*
 
 # Other build output
 *.o
 *.a
 
-# Python cache created when running the tests
+# Python cache
 __pycache__/
 *.pyc
 
