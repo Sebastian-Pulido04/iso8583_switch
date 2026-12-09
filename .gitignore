@@ -1,6 +1,12 @@
-# CMake build directories
+# CMake build output
+gateway/build/
 build/
 build-*/
+
+# Python virtual environment and caches
+.venv/
+__pycache__/
+*.pyc
 
 # Local SQLite databases created while testing
 *.sqlite
@@ -8,20 +14,24 @@ build-*/
 *.sqlite-shm
 *.db
 
-send_request.py
-
-# GDB history and core dumps
+# Diagnostic files: they contain complete messages, never commit them
+*.pcap
+*.pcapng
+trace.log
+*.strace
 .gdb_history
 core
 core.*
 
-# Other build output
-*.o
-*.a
+# Personal helper scripts and extra regression data (kept out of the repo)
+send_request.py
+fake_authorizer.py
+proc_ss.py
+regression/
 
-# Python cache
-__pycache__/
-*.pyc
+# Assignment document (submitted separately)
+*.docx
+~$*
 
 # Editor and OS files
 .vscode/
