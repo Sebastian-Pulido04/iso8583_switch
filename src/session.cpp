@@ -8,6 +8,7 @@
 
 #include "logger.hpp"
 #include "iso8583_parser.hpp"
+#include "rb01.hpp"
 #include <stdexcept>
 #include <string>
 #include <algorithm>
@@ -46,6 +47,13 @@ std::string transaction_date(const std::string& mmdd) {
     if(checked.tm_mon!=mm-1||checked.tm_mday!=dd)throw DatabaseError("invalid transaction date");
     char result[11];std::strftime(result,sizeof(result),"%Y-%m-%d",&checked);
     return result;
+}
+// RB-01 R2: the transaction year is the UTC calendar year when the gateway receives the message.
+int current_utc_year() {
+    const std::time_t now=std::time(nullptr);
+    std::tm tm{};
+    gmtime_r(&now,&tm);
+    return tm.tm_year+1900;
 }
 std::string right_trim(std::string v) {
     while(!v.empty() && v.back()==' ')v.pop_back();
@@ -265,7 +273,10 @@ std::string decision(const ParsedMessage& request, Database* db) {
 }
 ParsedMessage make_decline(const ParsedMessage& request, const std::string& code) {
     ParsedMessage response{};
-    response.mti=request.mti=="0100" ? "0110" : "0210";
+    // Response MTI = request MTI with function digit 0 -> 1 (0100 -> 0110, 0201 -> 0211).
+    // Same result as before for 0100 and 0200; correct for the RB-01 repeat requests.
+    response.mti=request.mti;
+    response.mti[2]=static_cast<char>(response.mti[2]+1);
     for(int de : {11,13,37,41}) {
         if(request.present[de]) {
             response.present[de]=true;
@@ -287,6 +298,7 @@ void Session::start() {
             std::string input;
             if(!read_frame(client_.native_handle(),input,idle_timeout))break;
             auto started=std::chrono::steady_clock::now();
+            const int receipt_year=current_utc_year();
             ParsedMessage request{};
             try {request=parser.parse(input.substr(2));}
             catch(const ParseError& e) {
@@ -295,6 +307,9 @@ void Session::start() {
             }
             bool local=(request.mti=="0100" || request.mti=="0200");
             std::string reason=local ? decision(request,database_.get()) : "";
+            // RB-01 runs after the existing rules: it only acts on requests that would
+            // otherwise be forwarded, so every existing decline keeps its response code.
+            if(reason.empty())reason=rb01_response_code(evaluate_rb01(request,receipt_year));
             if(!reason.empty()) {
                 const auto response=make_decline(request,reason);
                 std::string output=framed(parser.compose(response));
