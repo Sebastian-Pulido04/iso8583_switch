@@ -1,0 +1,12 @@
+# Build output (not submitted)
+build/
+
+# Disposable lab database and SQLite WAL/shared-memory files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Python bytecode created when running the tools and tests
+__pycache__/
+*.pyc

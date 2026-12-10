@@ -8,6 +8,7 @@
 
 #include "logger.hpp"
 #include "iso8583_parser.hpp"
+#include "permissions.hpp"
 #include <stdexcept>
 #include <string>
 #include <algorithm>
@@ -246,7 +247,7 @@ bool valid_luhn(const std::string& pan) {
     return sum%10==0;
 }
 std::string decision(const ParsedMessage& request, Database* db) {
-    for(int de : {2,4,11,13,37,42})if(!request.present[de])return "30";
+    for(int de : {2,3,4,11,13,37,42})if(!request.present[de])return "30";
     if(!digits(request.fields[4]) || request.fields[4].size()!=12)return "30";
     if(!digits(request.fields[11]) || request.fields[11].size()!=6 ||
        request.fields[13].size()!=4 || !digits(request.fields[13]) ||
@@ -254,15 +255,30 @@ std::string decision(const ParsedMessage& request, Database* db) {
     if(std::stoll(request.fields[4])>=1000000)return "61";
     if(!valid_luhn(request.fields[2]))return "14";
     if(!db)return "96";
-    try {
+     try {
         auto stmt=db->prepare("SELECT 1 FROM authorized_merchants WHERE merchant_ref=:merchant LIMIT 1");
         stmt.bind(":merchant",std::string_view(right_trim(request.fields[42])));
-        return stmt.step() ? "" : "03";
+        if(!stmt.step())return "03";
     } catch(const std::exception& error) {
         log(std::string("Merchant database error: ")+error.what());
         return "96";
     }
+    // Merchant plan check: only for registered merchants, looked up per transaction.
+    const auto type=transaction_type_id(request);
+    if(!type)return "30";
+    const auto merchant=right_trim(request.fields[42]);
+    try {
+        if(!merchant_permitted(*db,merchant,*type)) {
+            log("Permission denied merchant="+merchant+" type="+*type);
+            return "58";
+        }
+    } catch(const std::exception& error) {
+        log(std::string("Permission database error: ")+error.what());
+        return "96";
+    }
+    return "";
 }
+
 ParsedMessage make_decline(const ParsedMessage& request, const std::string& code) {
     ParsedMessage response{};
     response.mti=request.mti=="0100" ? "0110" : "0210";

@@ -26,3 +26,10 @@ target_compile_features(database PUBLIC cxx_std_17)
 target_include_directories(database PUBLIC include)
 target_link_libraries(database PUBLIC SQLite::SQLite3)
 target_link_libraries(gateway PRIVATE database)
+
+# W11D4: merchant permission lookup (read-only, per transaction).
+add_library(permissions STATIC src/permissions.cpp)
+target_include_directories(permissions PUBLIC include)
+target_compile_options(permissions PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+target_link_libraries(permissions PUBLIC database iso8583_parser)
+target_link_libraries(gateway PRIVATE permissions)
